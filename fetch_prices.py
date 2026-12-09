@@ -44,8 +44,7 @@ def universe():
     for f in ("tickers.txt",):
         if os.path.exists(f):
             for line in open(f):
-                s = line.split("#")[0].strip().upper()
-                if s:
+                for s in line.split("#")[0].upper().split():
                     syms.add(s)
     for s in os.environ.get("EXTRA_TICKERS", "").replace(",", " ").split():
         s = s.strip().upper()

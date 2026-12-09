@@ -1,6 +1,9 @@
 """Fetch real market prices for FinancialPlay and write data/prices.json.
 
 Stocks, ETFs and forex: Yahoo Finance (via yfinance), current price + previous close.
+Stocks trade 23/5 (Sun 9 PM to Fri 8 PM ET, break 8-9 PM), so stock prices use the latest
+extended-hours bar (pre-market, after-hours, overnight where Yahoo has it), and the previous
+close is the last regular close before the current trading day.
 Crypto: Coinbase spot rates, with Kraken's daily open (00:00 UTC) for the day's change.
 """
 import io, json, os, sys, time, datetime as dt
@@ -92,9 +95,51 @@ def yahoo_quotes(ysyms, refs=None):
                     last = float(c.iloc[-1])
                     prev = float(c.iloc[-2]) if len(c) >= 2 else None
                     if last > 0:
-                        out[y] = (last, prev)
+                        out[y] = (last, prev, pd.Timestamp(c.index[-1]).date())
                         if refs:
                             HIST[y] = [rnd(close_on_or_before(c, r)) for r in refs]
+            except Exception:
+                pass
+    return out
+
+
+ET = "America/New_York"
+
+
+def trade_day(now):
+    """Trading day the market is in at `now` (UTC): sessions run 9 PM ET the evening before to 8 PM ET
+    (8-9 PM belongs to the day that just ended). Weekends map back to Friday; holidays aren't special-cased."""
+    et = pd.Timestamp(now).tz_convert(ET)
+    d = et.date() + dt.timedelta(days=1) if et.hour >= 21 else et.date()
+    while d.weekday() >= 5:
+        d -= dt.timedelta(days=1)
+    if et.hour >= 21 and et.weekday() == 6:  # Sunday evening opens Monday
+        d = et.date() + dt.timedelta(days=1)
+    return d
+
+
+def yahoo_ext(ysyms):
+    """Latest extended-hours price per symbol from 5-minute bars incl. pre/post market: {ysym: (price, ts_utc)}."""
+    out = {}
+    for k in range(0, len(ysyms), 200):
+        chunk = ysyms[k:k + 200]
+        for attempt in range(3):
+            try:
+                df = yf.download(chunk, period="5d", interval="5m", prepost=True, group_by="ticker",
+                                 auto_adjust=False, threads=True, progress=False)
+                break
+            except Exception as e:
+                print("yahoo ext retry", e, file=sys.stderr)
+                time.sleep(5)
+        else:
+            continue
+        for y in chunk:
+            try:
+                c = (df[y]["Close"] if len(chunk) > 1 else df["Close"]).dropna()
+                if isinstance(c, pd.DataFrame):
+                    c = c.iloc[:, 0]
+                if len(c) and float(c.iloc[-1]) > 0:
+                    out[y] = (float(c.iloc[-1]), pd.Timestamp(c.index[-1]))
             except Exception:
                 pass
     return out
@@ -113,12 +158,29 @@ def main():
     ymap = {s: s.replace(".", "-") for s in syms}
     refs = ref_dates(now)
     q = yahoo_quotes(list(ymap.values()), refs)
+    try:
+        ext = yahoo_ext(list(q))
+    except Exception as e:
+        print("extended-hours prices failed", e, file=sys.stderr)
+        ext = {}
+    day = trade_day(now)
     s_px, pc, missing, hist = {}, {}, [], {}
+    n_ext = 0
     for s, y in ymap.items():
         if y in q:
-            s_px[s] = rnd(q[y][0])
-            if q[y][1]:
-                pc[s] = rnd(q[y][1])
+            last, prev, ldate = q[y]
+            # previous close = last regular close before the current trading day
+            prevc = prev if ldate >= day else last
+            price = last
+            e = ext.get(y)
+            if e:
+                ts = e[1].tz_localize("UTC") if e[1].tzinfo is None else e[1]
+                if ts.tz_convert(ET).date() >= ldate:
+                    price = e[0]
+                    n_ext += 1
+            s_px[s] = rnd(price)
+            if prevc:
+                pc[s] = rnd(prevc)
             if y in HIST:
                 hist[s] = HIST[y]
         else:
@@ -171,6 +233,7 @@ def main():
     os.makedirs("data", exist_ok=True)
     with open(OUT, "w") as f:
         json.dump(data, f, separators=(",", ":"))
+    print(f"trading day {day}; extended-hours prices for {n_ext} stocks")
     print(f"history: stocks {len(hist)} crypto {len(ch)} fx {len(fxh)}")
     print(f"stocks {len(s_px)} (missing {len(missing)}: {' '.join(missing[:40])}) crypto {len(cpx)} fx {len(fx)}")
     if len(s_px) < 50:

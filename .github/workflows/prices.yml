@@ -23,9 +23,19 @@ jobs:
         env:
           EXTRA_TICKERS: ${{ inputs.extra }}
       - name: Commit prices
+        # Runs can overlap or start from an older commit, and prices.json is simply replaced each
+        # time, so put the new file on top of the latest branch head instead of rebasing.
         run: |
           git config user.name "price-bot"
           git config user.email "price-bot@users.noreply.github.com"
-          git add data/prices.json
-          git commit -m "Prices $(date -u +%FT%TZ)" || echo "no change"
-          git pull --rebase && git push
+          cp data/prices.json "$RUNNER_TEMP/prices.json"
+          for i in 1 2 3 4 5; do
+            git fetch -q origin "$GITHUB_REF_NAME"
+            git reset -q --hard "origin/$GITHUB_REF_NAME"
+            cp "$RUNNER_TEMP/prices.json" data/prices.json
+            git add data/prices.json
+            git commit -q -m "Prices $(date -u +%FT%TZ)" || { echo "no change"; exit 0; }
+            git push -q origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep $((i * 3))
+          done
+          echo "push failed after 5 tries"; exit 1

@@ -1,0 +1,31 @@
+name: Fetch prices
+on:
+  workflow_dispatch:
+    inputs:
+      extra:
+        description: Extra tickers to price, space separated
+        required: false
+        default: ""
+permissions:
+  contents: write
+concurrency: prices
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yfinance pandas lxml requests
+      - run: python fetch_prices.py
+        env:
+          EXTRA_TICKERS: ${{ inputs.extra }}
+      - name: Commit prices
+        run: |
+          git config user.name "price-bot"
+          git config user.email "price-bot@users.noreply.github.com"
+          git add data/prices.json
+          git commit -m "Prices $(date -u +%FT%TZ)" || echo "no change"
+          git pull --rebase && git push

@@ -53,14 +53,29 @@ def universe():
     return sorted(syms), names
 
 
-def yahoo_quotes(ysyms):
-    """Return {ysym: (last, prev_close)} from daily bars."""
+def ref_dates(now):
+    """Start-of-period dates for the treemap: 1 week, 1 month, YTD (last close of last year), 1 year."""
+    d = now.date()
+    return [d - dt.timedelta(days=7), d - dt.timedelta(days=30), dt.date(d.year - 1, 12, 31), d - dt.timedelta(days=365)]
+
+
+def close_on_or_before(c, day):
+    """Last close on or before `day` from a date-indexed series, or None."""
+    idx = [i for i, ts in enumerate(c.index) if pd.Timestamp(ts).date() <= day]
+    return float(c.iloc[idx[-1]]) if idx else None
+
+
+HIST = {}  # ysym -> [w, m, ytd, y] reference closes
+
+
+def yahoo_quotes(ysyms, refs=None):
+    """Return {ysym: (last, prev_close)} from daily bars; fills HIST when refs given."""
     out = {}
     for k in range(0, len(ysyms), 200):
         chunk = ysyms[k:k + 200]
         for attempt in range(3):
             try:
-                df = yf.download(chunk, period="7d", interval="1d", group_by="ticker",
+                df = yf.download(chunk, period="2y" if refs else "7d", interval="1d", group_by="ticker",
                                  auto_adjust=False, threads=True, progress=False)
                 break
             except Exception as e:
@@ -78,6 +93,8 @@ def yahoo_quotes(ysyms):
                     prev = float(c.iloc[-2]) if len(c) >= 2 else None
                     if last > 0:
                         out[y] = (last, prev)
+                        if refs:
+                            HIST[y] = [rnd(close_on_or_before(c, r)) for r in refs]
             except Exception:
                 pass
     return out
@@ -94,19 +111,23 @@ def main():
     now = dt.datetime.now(dt.timezone.utc)
     syms, names = universe()
     ymap = {s: s.replace(".", "-") for s in syms}
-    q = yahoo_quotes(list(ymap.values()))
-    s_px, pc, missing = {}, {}, []
+    refs = ref_dates(now)
+    q = yahoo_quotes(list(ymap.values()), refs)
+    s_px, pc, missing, hist = {}, {}, [], {}
     for s, y in ymap.items():
         if y in q:
             s_px[s] = rnd(q[y][0])
             if q[y][1]:
                 pc[s] = rnd(q[y][1])
+            if y in HIST:
+                hist[s] = HIST[y]
         else:
             missing.append(s)
 
     # forex: units of each currency per 1 USD
     fx, fxp = {}, {}
-    fq = yahoo_quotes([f"USD{c}=X" for c in FX])
+    fq = yahoo_quotes([f"USD{c}=X" for c in FX], refs)
+    fxh = {c: HIST[f"USD{c}=X"] for c in FX if f"USD{c}=X" in HIST}
     try:
         cb = requests.get("https://api.coinbase.com/v2/exchange-rates?currency=USD", headers=UA, timeout=30).json()["data"]["rates"]
     except Exception as e:
@@ -122,7 +143,7 @@ def main():
             fx[c] = rnd(float(cb[c]))
 
     # crypto: Coinbase spot, Kraken daily open for the change
-    cpx, cpc = {}, {}
+    cpx, cpc, ch = {}, {}, {}
     for c in CRYPTO:
         k = KRAKEN_ALIAS.get(c, c)
         try:
@@ -133,15 +154,24 @@ def main():
                 cpc[c] = rnd(float(v["o"]))
         except Exception:
             pass
+        try:  # daily candles (up to 720 days) for the treemap's period changes
+            r = requests.get(f"https://api.kraken.com/0/public/OHLC?pair={k}USD&interval=1440", headers=UA, timeout=20).json()
+            if not r.get("error") and r.get("result"):
+                rows = next(v for kk, v in r["result"].items() if kk != "last")
+                days = [(dt.datetime.fromtimestamp(int(x[0]), dt.timezone.utc).date(), float(x[4])) for x in rows]
+                ch[c] = [rnd(next((p for d, p in reversed(days) if d <= rf), None)) for rf in refs]
+        except Exception:
+            pass
         if c in cb and float(cb[c]) > 0:
             cpx[c] = rnd(1 / float(cb[c]))  # Coinbase spot wins when available
         time.sleep(0.2)
 
     data = {"t": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "s": s_px, "pc": pc, "c": cpx, "cpc": cpc,
-            "fx": fx, "fxp": fxp, "n": {s: names[s] for s in s_px if s in names}, "x": sorted(missing)}
+            "fx": fx, "fxp": fxp, "hd": [r.isoformat() for r in refs], "h": hist, "ch": ch, "fxh": fxh, "n": {s: names[s] for s in s_px if s in names}, "x": sorted(missing)}
     os.makedirs("data", exist_ok=True)
     with open(OUT, "w") as f:
         json.dump(data, f, separators=(",", ":"))
+    print(f"history: stocks {len(hist)} crypto {len(ch)} fx {len(fxh)}")
     print(f"stocks {len(s_px)} (missing {len(missing)}: {' '.join(missing[:40])}) crypto {len(cpx)} fx {len(fx)}")
     if len(s_px) < 50:
         sys.exit("too few stock prices, not publishing")
